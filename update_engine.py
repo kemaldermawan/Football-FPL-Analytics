@@ -4,23 +4,101 @@ so that all Parquet caches under data/ are fresh.
 
     python update_engine.py
 """
-import os
+from datetime import datetime, timezone
 import json
-import requests
+import os
+import time
 import pandas as pd
+import requests
+from requests.adapters import HTTPAdapter
 import soccerdata as sd
 
 from src.config import (
-    DATA_DIR, PATH_FPL_STATIC, PATH_FPL_FIXTURES, PATH_FPL_TEAMS,
-    PATH_NEXT_OPPONENT, PATH_FIXTURE_RUN, PATH_SEASON_STATUS, PATH_EVENT_RAW,
-    PATH_ADVANCED_STATS, PATH_TEAM_FORM, FPL_BOOTSTRAP_URL, FPL_FIXTURES_URL,
+    CLUB_NAME_MAP,
+    DATA_DIR,
+    FPL_BOOTSTRAP_URL,
+    FPL_ELEMENT_SUMMARY_URL,
+    FPL_FIXTURES_URL,
+    PATH_ADVANCED_STATS,
+    PATH_EVENT_RAW,
+    PATH_FIXTURE_RUN,
+    PATH_FPL_FIXTURES,
+    PATH_FPL_STATIC,
+    PATH_FPL_TEAMS,
+    PATH_NEXT_OPPONENT,
+    PATH_PLAYER_HISTORY,
+    PATH_SEASON_STATUS,
+    PATH_TEAM_FORM,
 )
 
 ROLLING_WINDOW = 5  # number of most recent matches used for form ratings
 
+STATIC_PLAYER_COLUMNS = [
+    "id", "first_name", "second_name", "web_name", "team", "team_name",
+    "element_type", "position_name", "now_cost", "total_points", "event_points",
+    "ep_next", "form", "minutes", "starts", "status",
+    "chance_of_playing_next_round", "rolling_minutes_per_match",
+    "goals_scored", "assists", "clean_sheets", "goals_conceded", "saves",
+    "yellow_cards", "red_cards", "bps", "influence", "creativity", "threat",
+    "ict_index", "expected_goals", "expected_assists",
+    "expected_goal_involvements", "expected_goals_conceded",
+    "cost_change_event", "cost_change_start", "selected_by_percent",
+    "transfers_in_event", "transfers_out_event", "news",
+]
+
+HISTORY_COLUMNS = [
+    "element", "round", "opponent_team", "was_home", "total_points",
+    "minutes", "goals_scored", "assists", "clean_sheets", "saves", "bps",
+    "expected_goals", "expected_assists", "expected_goals_conceded", "value",
+]
+
 
 def _ensure_data_dir():
     os.makedirs(DATA_DIR, exist_ok=True)
+
+
+def _season_start_year_from_dt(dt: datetime) -> str:
+    """European football seasons run Aug-May: Jul-Dec belongs to `year/(year+1)`,
+    Jan-Jun belongs to `(year-1)/year`."""
+    start_year = dt.year if dt.month >= 7 else dt.year - 1
+    return str(start_year)
+
+
+def detect_active_season(
+    events_df: pd.DataFrame | None = None,
+    fixtures_df: pd.DataFrame | None = None,
+    reference_date: datetime | None = None,
+) -> str:
+    """Dynamically detect the active FPL/EPL season start year (e.g., '2026'
+    for the 2026/2027 campaign) from FPL events metadata, fixtures kickoff
+    dates, cached season status, or the current calendar date."""
+    if events_df is not None and not events_df.empty and "deadline_time" in events_df.columns:
+        deadlines = pd.to_datetime(events_df["deadline_time"], errors="coerce", utc=True).dropna()
+        if not deadlines.empty:
+            return _season_start_year_from_dt(deadlines.min().to_pydatetime())
+
+    if fixtures_df is None and os.path.exists(PATH_FPL_FIXTURES):
+        try:
+            fixtures_df = pd.read_parquet(PATH_FPL_FIXTURES, columns=["kickoff_time"], engine="pyarrow")
+        except Exception:
+            fixtures_df = None
+
+    if fixtures_df is not None and not fixtures_df.empty and "kickoff_time" in fixtures_df.columns:
+        kickoffs = pd.to_datetime(fixtures_df["kickoff_time"], errors="coerce", utc=True).dropna()
+        if not kickoffs.empty:
+            return _season_start_year_from_dt(kickoffs.min().to_pydatetime())
+
+    if os.path.exists(PATH_SEASON_STATUS):
+        try:
+            with open(PATH_SEASON_STATUS) as f:
+                cached_season = json.load(f).get("active_season")
+            if cached_season:
+                return str(cached_season)
+        except Exception:
+            pass
+
+    now = reference_date or datetime.now(timezone.utc)
+    return _season_start_year_from_dt(now)
 
 
 def update_fpl_data():
@@ -39,10 +117,9 @@ def update_fpl_data():
     positions_df = pd.DataFrame(data["element_types"])
     events_df = pd.DataFrame(data["events"])
 
-    # Number of gameweeks completed so far this season — used to turn each
-    # player's cumulative `minutes` into an average minutes-per-match figure
-    # (a simple but honest proxy for "rolling" playing time, since the
-    # public bootstrap endpoint doesn't expose a true last-5-match window).
+    active_season = detect_active_season(events_df=events_df)
+    season_label = f"{active_season}/{int(active_season) + 1}"
+
     finished_events = int(events_df["finished"].sum()) if "finished" in events_df.columns else 0
     has_current_event = bool(events_df["is_current"].any()) if "is_current" in events_df.columns else False
     total_events = len(events_df)
@@ -56,20 +133,22 @@ def update_fpl_data():
         )
     elif finished_events < total_events:
         season_status = "IN_PROGRESS"
-        status_message = f"Season in progress: {finished_events}/{total_events} gameweeks completed."
+        status_message = f"Season {season_label} in progress: {finished_events}/{total_events} gameweeks completed."
     else:
         season_status = "SEASON_COMPLETE"
-        status_message = "All gameweeks for this season have been played."
+        status_message = f"All gameweeks for the {season_label} season have been played."
 
     with open(PATH_SEASON_STATUS, "w") as f:
         json.dump({
+            "active_season": active_season,
+            "season_label": season_label,
             "season_status": season_status,
             "message": status_message,
             "finished_events": finished_events,
             "total_events": total_events,
         }, f)
 
-    print(f"Season status: {season_status} — {status_message}")
+    print(f"Season status ({season_label}): {season_status} — {status_message}")
 
     finished_events_for_minutes = max(finished_events, 1)  # avoid division by zero pre-season
 
@@ -81,16 +160,22 @@ def update_fpl_data():
 
     players_df["rolling_minutes_per_match"] = (
         pd.to_numeric(players_df["minutes"], errors="coerce").fillna(0) / finished_events_for_minutes
-    ).clip(upper=90)
+    ).clip(upper=90).astype("float32")
 
-    clean_df = players_df[[
-        "id", "first_name", "second_name", "team_name", "position_name",
-        "now_cost", "total_points", "ep_next", "form", "minutes", "status",
-        "chance_of_playing_next_round", "rolling_minutes_per_match",
-        "goals_scored", "assists", "expected_goals", "expected_assists",
-        "cost_change_event", "cost_change_start", "selected_by_percent",
-        "transfers_in_event", "transfers_out_event",
-    ]].copy()
+    float_cols = [
+        "ep_next", "form", "influence", "creativity", "threat", "ict_index",
+        "expected_goals", "expected_assists", "expected_goal_involvements",
+        "expected_goals_conceded", "selected_by_percent",
+    ]
+    for col in float_cols:
+        if col in players_df.columns:
+            players_df[col] = pd.to_numeric(players_df[col], errors="coerce").fillna(0.0).astype("float32")
+
+    if "news" in players_df.columns:
+        players_df["news"] = players_df["news"].fillna("").astype(str)
+
+    selected_cols = [c for c in STATIC_PLAYER_COLUMNS if c in players_df.columns]
+    clean_df = players_df[selected_cols].copy()
 
     clean_df.to_parquet(PATH_FPL_STATIC, engine="pyarrow", index=False)
     print(f"FPL data correctly mapped and serialized to {PATH_FPL_STATIC}")
@@ -213,64 +298,265 @@ def _update_fixture_run(fixtures_df: pd.DataFrame, horizon: int = 5):
     print(f"Next-{horizon}-gameweek fixture difficulty serialized to {PATH_FIXTURE_RUN}")
 
 
-def update_event_data(season: str = "2023"):
-    print("Initiating connection to Understat via soccerdata...")
+def _team_finished_match_stats() -> tuple[dict[int, tuple[int, int]], int]:
+    """Return ({team_id: (finished_count, latest_finished_round)}, global_finished_events)."""
+    global_finished = 0
+    if os.path.exists(PATH_SEASON_STATUS):
+        try:
+            with open(PATH_SEASON_STATUS) as f:
+                global_finished = int(json.load(f).get("finished_events", 0))
+        except Exception:
+            global_finished = 0
+
+    team_stats: dict[int, tuple[int, int]] = {}
+    if not os.path.exists(PATH_FPL_FIXTURES):
+        return team_stats, global_finished
+
+    fx = pd.read_parquet(PATH_FPL_FIXTURES, engine="pyarrow")
+    needed = {"finished", "event", "team_h", "team_a"}
+    if fx.empty or not needed.issubset(fx.columns):
+        return team_stats, global_finished
+
+    fin = fx[fx["finished"].fillna(False).astype(bool)].copy()
+    fin["event"] = pd.to_numeric(fin["event"], errors="coerce")
+    fin = fin.dropna(subset=["event"])
+    if fin.empty:
+        return team_stats, global_finished
+
+    home = fin[["team_h", "event"]].rename(columns={"team_h": "team_id"})
+    away = fin[["team_a", "event"]].rename(columns={"team_a": "team_id"})
+    combined = pd.concat([home, away], ignore_index=True)
+    agg = combined.groupby("team_id")["event"].agg(["count", "max"])
+    for tid, row in agg.iterrows():
+        team_stats[int(tid)] = (int(row["count"]), int(row["max"]))
+
+    return team_stats, max(global_finished, int(fin["event"].max()))
+
+
+def update_player_history(sleep_seconds: float = 0.15):
+    """Fetch per-gameweek player history from FPL element-summary/{id} for
+    active players (minutes > 0) using connection pooling, jittered rate
+    limiting, and incremental caching of already-finished gameweeks."""
+    if not os.path.exists(PATH_FPL_STATIC):
+        print("Player history skipped: run update_fpl_data() first.")
+        return
+
+    players_df = pd.read_parquet(PATH_FPL_STATIC, engine="pyarrow")
+    if players_df.empty or "id" not in players_df.columns:
+        print("Player history skipped: no player IDs found.")
+        return
+
+    active_players = players_df[pd.to_numeric(players_df["minutes"], errors="coerce").fillna(0) > 0].copy()
+    if active_players.empty:
+        print("Player history skipped: no active players with minutes > 0 (pre-season).")
+        return
+
+    team_stats, global_finished = _team_finished_match_stats()
+
+    existing_df = pd.DataFrame(columns=HISTORY_COLUMNS)
+    cached_summary: dict[int, tuple[int, int]] = {}
+    if os.path.exists(PATH_PLAYER_HISTORY):
+        try:
+            existing_df = pd.read_parquet(PATH_PLAYER_HISTORY, engine="pyarrow")
+            if not existing_df.empty and {"element", "round"}.issubset(existing_df.columns):
+                agg = existing_df.groupby("element")["round"].agg(["count", "max"])
+                for eid, row in agg.iterrows():
+                    cached_summary[int(eid)] = (int(row["count"]), int(row["max"]))
+        except Exception as e:
+            print(f"Warning: could not read existing player history cache ({e}); rebuilding.")
+            existing_df = pd.DataFrame(columns=HISTORY_COLUMNS)
+
+    players_to_fetch: list[int] = []
+    skipped_ids: set[int] = set()
+    for _, prow in active_players.iterrows():
+        pid = int(prow["id"])
+        tid = int(prow["team"]) if "team" in prow and pd.notna(prow["team"]) else None
+        cached = cached_summary.get(pid)
+
+        is_up_to_date = False
+        if cached is not None:
+            cached_count, cached_max_round = cached
+            if tid is not None and tid in team_stats:
+                expected_count, expected_max_round = team_stats[tid]
+                is_up_to_date = (
+                    expected_count > 0
+                    and cached_count >= expected_count
+                    and cached_max_round >= expected_max_round
+                )
+            elif global_finished > 0:
+                is_up_to_date = cached_max_round >= global_finished
+
+        if is_up_to_date:
+            skipped_ids.add(pid)
+        else:
+            players_to_fetch.append(pid)
+
+    print(
+        f"Syncing player gameweek history: {len(players_to_fetch)} to fetch, "
+        f"{len(skipped_ids)} cached up-to-date."
+    )
+
+    if not players_to_fetch and not existing_df.empty:
+        print(f"Player history cache already current at {PATH_PLAYER_HISTORY}")
+        return
+
+    fetched_frames: list[pd.DataFrame] = []
+    session = requests.Session()
+    adapter = HTTPAdapter(pool_connections=10, pool_maxsize=10)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+
     try:
-        understat = sd.Understat(leagues="ENG-Premier League", seasons=season)
+        for idx, pid in enumerate(players_to_fetch):
+            url = FPL_ELEMENT_SUMMARY_URL.format(player_id=pid)
+            try:
+                resp = session.get(url, timeout=10)
+                resp.raise_for_status()
+                history = resp.json().get("history", [])
+                if history:
+                    pdf = pd.DataFrame(history)
+                    if "element" not in pdf.columns:
+                        pdf["element"] = pid
+                    cols = [c for c in HISTORY_COLUMNS if c in pdf.columns]
+                    fetched_frames.append(pdf[cols])
+            except requests.RequestException as e:
+                print(f"Warning: failed element-summary/{pid}: {e}")
+
+            if sleep_seconds > 0 and idx < len(players_to_fetch) - 1:
+                time.sleep(sleep_seconds)
+    finally:
+        session.close()
+
+    kept_existing = (
+        existing_df[existing_df["element"].isin(skipped_ids)].copy()
+        if not existing_df.empty and skipped_ids
+        else pd.DataFrame(columns=HISTORY_COLUMNS)
+    )
+
+    parts = [df for df in [kept_existing, *fetched_frames] if not df.empty]
+    if not parts:
+        print("No player history records collected.")
+        return
+
+    combined = pd.concat(parts, ignore_index=True)
+    for col in HISTORY_COLUMNS:
+        if col not in combined.columns:
+            combined[col] = 0
+
+    combined = combined[HISTORY_COLUMNS].copy()
+    for col in ["expected_goals", "expected_assists", "expected_goals_conceded"]:
+        combined[col] = pd.to_numeric(combined[col], errors="coerce").fillna(0.0).astype("float32")
+    combined["was_home"] = combined["was_home"].astype(bool)
+    int_cols = [
+        "element", "round", "opponent_team", "total_points", "minutes",
+        "goals_scored", "assists", "clean_sheets", "saves", "bps", "value",
+    ]
+    for col in int_cols:
+        combined[col] = pd.to_numeric(combined[col], errors="coerce").fillna(0).astype("int32")
+
+    combined = combined.sort_values(["element", "round"]).reset_index(drop=True)
+    combined.to_parquet(PATH_PLAYER_HISTORY, engine="pyarrow", index=False)
+    print(f"Player gameweek history ({len(combined)} rows) serialized to {PATH_PLAYER_HISTORY}")
+
+
+def update_event_data(season: str | None = None):
+    active_season = season or detect_active_season()
+    print(f"Initiating connection to Understat via soccerdata (season={active_season})...")
+    try:
+        understat = sd.Understat(leagues="ENG-Premier League", seasons=active_season)
         shots_df = understat.read_shot_events().reset_index()
     except Exception as e:
         print(f"Failed to fetch Understat event data: {e}")
         return
 
+    schedule_df = None
+    try:
+        schedule_df = understat.read_schedule(include_matches_without_data=False).reset_index()
+    except Exception as e:
+        print(f"Note: Understat schedule fetch unavailable ({e}); pairing directly from shots.")
+
     shots_df.to_parquet(PATH_EVENT_RAW, engine="pyarrow", index=False)
     print(f"Spatial event data serialized to {PATH_EVENT_RAW}")
 
-    _update_team_rolling_form(shots_df)
+    _update_team_rolling_form(shots_df, schedule_df=schedule_df)
 
 
-def _update_team_rolling_form(shots_df: pd.DataFrame):
-    """Derives rolling xG-for / xG-against per team from shot event data,
-    used by predictor.py's Dixon-Coles strength ratings and by the Custom
-    xPts fixture-difficulty multiplier."""
+def _update_team_rolling_form(shots_df: pd.DataFrame, schedule_df: pd.DataFrame | None = None):
+    """Derives rolling xG-for / xG-against per team from match-paired shot
+    event data, used by predictor.py's Dixon-Coles strength ratings and by
+    the Custom xPts fixture-difficulty multiplier."""
     if shots_df.empty:
         return
 
     team_col = next((c for c in ["team", "Team"] if c in shots_df.columns), None)
     xg_col = next((c for c in shots_df.columns if c.lower() == "xg"), None)
+    match_col = next((c for c in ["game_id", "match_id", "game"] if c in shots_df.columns), None)
     date_col = next((c for c in ["date", "Date", "match_date"] if c in shots_df.columns), None)
 
-    if not team_col or not xg_col:
-        print("Rolling form skipped: shot data missing team/xG columns.")
+    if not team_col or not xg_col or not match_col:
+        print("Rolling form skipped: shot data missing team, match_id/game_id, or xG columns.")
         return
 
     df = shots_df.copy()
-    df[xg_col] = pd.to_numeric(df[xg_col], errors="coerce").fillna(0)
+    df[xg_col] = pd.to_numeric(df[xg_col], errors="coerce").fillna(0.0)
+    df[team_col] = df[team_col].astype(str).replace(CLUB_NAME_MAP)
 
+    agg_spec: dict[str, str] = {xg_col: "sum"}
     if date_col:
         df[date_col] = pd.to_datetime(df[date_col], errors="coerce")
-        df = df.sort_values(date_col)
+        agg_spec[date_col] = "min"
 
-    xg_for = (
-        df.groupby(team_col)[xg_col]
-        .apply(lambda s: s.tail(ROLLING_WINDOW * 20).sum() / max(1, min(len(s), ROLLING_WINDOW * 20)) * ROLLING_WINDOW)
-        .reset_index(name="Rolling_xG")
+    match_team = df.groupby([match_col, team_col], as_index=False).agg(agg_spec)
+    match_team = match_team.rename(columns={xg_col: "xG_For"})
+
+    # Ensure 0-shot teams from finished Understat matches are still accounted for
+    if schedule_df is not None and not schedule_df.empty:
+        sched_match_col = next((c for c in ["game_id", "match_id", "game"] if c in schedule_df.columns), None)
+        if sched_match_col and {"home_team", "away_team"}.issubset(schedule_df.columns):
+            sched = schedule_df.copy()
+            sched["home_team"] = sched["home_team"].astype(str).replace(CLUB_NAME_MAP)
+            sched["away_team"] = sched["away_team"].astype(str).replace(CLUB_NAME_MAP)
+            existing_pairs = set(zip(match_team[match_col], match_team[team_col]))
+            missing_rows = []
+            for _, srow in sched.iterrows():
+                mid = srow[sched_match_col]
+                sdate = pd.to_datetime(srow.get("date"), errors="coerce") if date_col else None
+                for t_name in (srow["home_team"], srow["away_team"]):
+                    if (mid, t_name) not in existing_pairs:
+                        row_dict = {match_col: mid, team_col: t_name, "xG_For": 0.0}
+                        if date_col:
+                            row_dict[date_col] = sdate
+                        missing_rows.append(row_dict)
+            if missing_rows:
+                match_team = pd.concat([match_team, pd.DataFrame(missing_rows)], ignore_index=True)
+
+    # Reconstruct conceded xG by pairing opposing teams within the same match
+    match_total_xg = match_team.groupby(match_col)["xG_For"].transform("sum")
+    match_team["xG_Against"] = (match_total_xg - match_team["xG_For"]).clip(lower=0.0)
+
+    sort_cols = [date_col, match_col] if date_col else [match_col]
+    match_team = match_team.sort_values(sort_cols, kind="mergesort")
+
+    recent = match_team.groupby(team_col, group_keys=False).tail(ROLLING_WINDOW)
+    form_df = recent.groupby(team_col, as_index=False).agg(
+        Matches_Counted=(match_col, "count"),
+        Rolling_xG=("xG_For", "sum"),
+        Rolling_xGA=("xG_Against", "sum"),
     )
+    form_df = form_df.rename(columns={team_col: "Team"})
+    form_df["Rolling_xG"] = form_df["Rolling_xG"].round(4)
+    form_df["Rolling_xGA"] = form_df["Rolling_xGA"].round(4)
+    form_df["Rolling_xG_Diff"] = (form_df["Rolling_xG"] - form_df["Rolling_xGA"]).round(4)
 
-    # xGA: sum of xG from the "opponent" perspective isn't directly available
-    # from a one-sided shot table, so approximate using league-average xG
-    # against as a placeholder until a fixture-paired dataset is wired in.
-    league_avg_xg = df[xg_col].mean() if not df.empty else 1.3
-    xg_for["Rolling_xGA"] = league_avg_xg * ROLLING_WINDOW
-
-    xg_for = xg_for.rename(columns={team_col: "Team"})
-    xg_for.to_parquet(PATH_TEAM_FORM, engine="pyarrow", index=False)
+    form_df.to_parquet(PATH_TEAM_FORM, engine="pyarrow", index=False)
     print(f"Rolling team form serialized to {PATH_TEAM_FORM}")
 
 
-def update_advanced_fbref_data(season: str = "2023"):
-    print("Initiating full-scale data extraction from FBref (EPL)...")
+def update_advanced_fbref_data(season: str | None = None):
+    active_season = season or detect_active_season()
+    print(f"Initiating full-scale data extraction from FBref (EPL, season={active_season})...")
     try:
-        fbref = sd.FBref(leagues="ENG-Premier League", seasons=season)
+        fbref = sd.FBref(leagues="ENG-Premier League", seasons=active_season)
 
         standard_df = fbref.read_player_season_stats(stat_type="standard").reset_index()
         shooting_df = fbref.read_player_season_stats(stat_type="shooting").reset_index()
@@ -294,6 +580,7 @@ if __name__ == "__main__":
     _ensure_data_dir()
     update_fpl_data()
     update_fixtures()
+    update_player_history()
     update_event_data()
     update_advanced_fbref_data()
     print("\nETL pipeline complete. Launch the dashboard with: streamlit run app.py")

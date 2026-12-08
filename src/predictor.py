@@ -230,3 +230,88 @@ def run_monte_carlo(home_xg: float, away_xg: float, iterations: int = 10000,
     away_wins = np.sum(home_sim < away_sim)
 
     return home_wins / iterations, draws / iterations, away_wins / iterations
+
+
+def compute_league_standings(
+    fixtures_df: pd.DataFrame,
+    teams_df: pd.DataFrame,
+    form_window: int = 5,
+) -> pd.DataFrame:
+    """Compute the Premier League standings table from finished FPL fixtures.
+
+    Returns columns: Pos, Team, P, W, D, L, GF, GA, GD, Pts, Form
+    sorted by Pts desc, GD desc, GF desc, Team asc.
+    """
+    cols = ["Pos", "Team", "P", "W", "D", "L", "GF", "GA", "GD", "Pts", "Form"]
+    if teams_df is None or teams_df.empty or not {"id", "name"}.issubset(teams_df.columns):
+        return pd.DataFrame(columns=cols)
+
+    team_map = dict(zip(teams_df["id"], teams_df["name"]))
+    records: dict[int, dict] = {
+        int(tid): {
+            "Team": str(name),
+            "P": 0, "W": 0, "D": 0, "L": 0,
+            "GF": 0, "GA": 0, "GD": 0, "Pts": 0,
+            "_results": [],
+        }
+        for tid, name in team_map.items()
+    }
+
+    needed = {"team_h", "team_a", "team_h_score", "team_a_score", "finished"}
+    if fixtures_df is not None and not fixtures_df.empty and needed.issubset(fixtures_df.columns):
+        played = fixtures_df[fixtures_df["finished"].fillna(False).astype(bool)].copy()
+        played["team_h_score"] = pd.to_numeric(played["team_h_score"], errors="coerce")
+        played["team_a_score"] = pd.to_numeric(played["team_a_score"], errors="coerce")
+        played = played.dropna(subset=["team_h_score", "team_a_score"])
+
+        sort_cols = []
+        if "kickoff_time" in played.columns:
+            played["_kickoff_dt"] = pd.to_datetime(played["kickoff_time"], errors="coerce", utc=True)
+            sort_cols.append("_kickoff_dt")
+        if "event" in played.columns:
+            played["_event_num"] = pd.to_numeric(played["event"], errors="coerce")
+            sort_cols.append("_event_num")
+        if "id" in played.columns:
+            sort_cols.append("id")
+        if sort_cols:
+            played = played.sort_values(sort_cols, kind="mergesort")
+
+        for _, fx in played.iterrows():
+            h_id = int(fx["team_h"])
+            a_id = int(fx["team_a"])
+            if h_id not in records or a_id not in records:
+                continue
+
+            hg = int(fx["team_h_score"])
+            ag = int(fx["team_a_score"])
+
+            for tid, gf, ga in ((h_id, hg, ag), (a_id, ag, hg)):
+                rec = records[tid]
+                rec["P"] += 1
+                rec["GF"] += gf
+                rec["GA"] += ga
+                if gf > ga:
+                    rec["W"] += 1
+                    rec["Pts"] += 3
+                    rec["_results"].append("W")
+                elif gf == ga:
+                    rec["D"] += 1
+                    rec["Pts"] += 1
+                    rec["_results"].append("D")
+                else:
+                    rec["L"] += 1
+                    rec["_results"].append("L")
+
+    rows = []
+    for rec in records.values():
+        rec["GD"] = rec["GF"] - rec["GA"]
+        rec["Form"] = " ".join(rec["_results"][-form_window:]) if form_window > 0 else ""
+        rows.append({k: v for k, v in rec.items() if k != "_results"})
+
+    standings_df = pd.DataFrame(rows)
+    standings_df = standings_df.sort_values(
+        ["Pts", "GD", "GF", "Team"],
+        ascending=[False, False, False, True],
+    ).reset_index(drop=True)
+    standings_df.insert(0, "Pos", range(1, len(standings_df) + 1))
+    return standings_df[cols]

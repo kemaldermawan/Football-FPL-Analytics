@@ -29,3 +29,6 @@ models/
 # Berkas Sistem Operasi Linux/Mac/Windows
 .DS_Store
 Thumbs.db
+
+snapshot.py
+project_snapshot.py

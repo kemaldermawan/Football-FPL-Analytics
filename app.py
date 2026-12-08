@@ -9,8 +9,8 @@ from src.visuals import create_scatter_plot, create_team_bar_chart, create_pizza
 from src.club_colors import style_table_by_club
 from src.tactical import draw_pass_network
 from src.predictor import (
-    compute_team_strengths_from_results, expected_goals, generate_score_matrix,
-    calculate_match_odds, calculate_clean_sheet_probability, run_monte_carlo,
+    compute_team_strengths_from_results, compute_league_standings, expected_goals,
+    generate_score_matrix, calculate_match_odds, calculate_clean_sheet_probability, run_monte_carlo,
 )
 from src.analytics_engine import (
     load_advanced_metrics, generate_predicted_lineup, plot_tactical_quadrant,
@@ -27,8 +27,6 @@ from src.market_dynamics import calculate_price_momentum, calculate_long_term_va
 from src.risk_engine import calculate_rotation_risk
 from src.backtest_engine import run_backtest_evaluation
 from src.weather_engine import fetch_matchday_weather, analyze_weather_impact
-from src.probabilistic_models import calculate_expected_bps, optimize_bench_order
-from src.portfolio_theory import calculate_squad_variance
 from src.probabilistic_models import calculate_expected_bps, optimize_bench_order
 from src.portfolio_theory import calculate_squad_variance
 from src.ml_engine import train_and_predict_points
@@ -1048,42 +1046,38 @@ if app_module == "FPL Decision Engine":
                 else:
                     st.warning("Insufficient data to train the ML model. Ensure minutes filter is broad enough.")
 
-        # --- Live Standings 2026/2027 ---
+        # --- Live Standings ---
         with tab_standings:
-            st.subheader("Live Premier League Standings (2026/2027)")
-            st.info("Real-time league table monitoring actual club performance, goal differences, and current form to guide your tactical FPL decisions.")
-            
+            season_label = season_info.get("season_label", "2026/2027")
+            st.subheader(f"Live Premier League Standings ({season_label})")
+            st.info("Real-time league table computed automatically from finished fixtures, including goal difference and last-5 match form.")
+
             try:
-                standings_data = [
-                    {"Pos": 1, "Team": "Man City", "P": 0, "W": 0, "D": 0, "L": 0, "GF": 0, "GA": 0, "GD": 0, "Pts": 0},
-                    {"Pos": 2, "Team": "Arsenal", "P": 0, "W": 0, "D": 0, "L": 0, "GF": 0, "GA": 0, "GD": 0, "Pts": 0},
-                    {"Pos": 3, "Team": "Liverpool", "P": 0, "W": 0, "D": 0, "L": 0, "GF": 0, "GA": 0, "GD": 0, "Pts": 0},
-                    {"Pos": 4, "Team": "Chelsea", "P": 0, "W": 0, "D": 0, "L": 0, "GF": 0, "GA": 0, "GD": 0, "Pts": 0},
-                    {"Pos": 5, "Team": "Tottenham", "P": 0, "W": 0, "D": 0, "L": 0, "GF": 0, "GA": 0, "GD": 0, "Pts": 0},
-                    {"Pos": 6, "Team": "Newcastle", "P": 0, "W": 0, "D": 0, "L": 0, "GF": 0, "GA": 0, "GD": 0, "Pts": 0},
-                    {"Pos": 7, "Team": "Aston Villa", "P": 0, "W": 0, "D": 0, "L": 0, "GF": 0, "GA": 0, "GD": 0, "Pts": 0},
-                    {"Pos": 8, "Team": "Man Utd", "P": 0, "W": 0, "D": 0, "L": 0, "GF": 0, "GA": 0, "GD": 0, "Pts": 0},
-                    {"Pos": 9, "Team": "Brighton", "P": 0, "W": 0, "D": 0, "L": 0, "GF": 0, "GA": 0, "GD": 0, "Pts": 0},
-                    {"Pos": 10, "Team": "West Ham", "P": 0, "W": 0, "D": 0, "L": 0, "GF": 0, "GA": 0, "GD": 0, "Pts": 0},
-                    {"Pos": 11, "Team": "Crystal Palace", "P": 0, "W": 0, "D": 0, "L": 0, "GF": 0, "GA": 0, "GD": 0, "Pts": 0},
-                    {"Pos": 12, "Team": "Brentford", "P": 0, "W": 0, "D": 0, "L": 0, "GF": 0, "GA": 0, "GD": 0, "Pts": 0},
-                    {"Pos": 13, "Team": "Fulham", "P": 0, "W": 0, "D": 0, "L": 0, "GF": 0, "GA": 0, "GD": 0, "Pts": 0},
-                    {"Pos": 14, "Team": "Everton", "P": 0, "W": 0, "D": 0, "L": 0, "GF": 0, "GA": 0, "GD": 0, "Pts": 0},
-                    {"Pos": 15, "Team": "Bournemouth", "P": 0, "W": 0, "D": 0, "L": 0, "GF": 0, "GA": 0, "GD": 0, "Pts": 0},
-                    {"Pos": 16, "Team": "Wolves", "P": 0, "W": 0, "D": 0, "L": 0, "GF": 0, "GA": 0, "GD": 0, "Pts": 0},
-                    {"Pos": 17, "Team": "Nottingham Forest", "P": 0, "W": 0, "D": 0, "L": 0, "GF": 0, "GA": 0, "GD": 0, "Pts": 0},
-                    {"Pos": 18, "Team": "Leeds", "P": 0, "W": 0, "D": 0, "L": 0, "GF": 0, "GA": 0, "GD": 0, "Pts": 0},
-                    {"Pos": 19, "Team": "Burnley", "P": 0, "W": 0, "D": 0, "L": 0, "GF": 0, "GA": 0, "GD": 0, "Pts": 0},
-                    {"Pos": 20, "Team": "Coventry City", "P": 0, "W": 0, "D": 0, "L": 0, "GF": 0, "GA": 0, "GD": 0, "Pts": 0}
-                ]
-                standings_df = pd.DataFrame(standings_data)
-                
-                st.dataframe(
-                    style_table_by_club(standings_df, team_col="Team"),
-                    use_container_width=True,
-                    height=750,
-                    hide_index=True
-                )
+                fixtures_full_df = get_all_fixtures()
+                fpl_teams_data = get_fpl_team_strengths()
+                standings_df = compute_league_standings(fixtures_full_df, fpl_teams_data)
+
+                if standings_df.empty:
+                    st.warning("Standings data unavailable. Run `python update_engine.py` to sync fixtures and club metadata.")
+                else:
+                    st.dataframe(
+                        style_table_by_club(standings_df, team_col="Team"),
+                        use_container_width=True,
+                        height=750,
+                        hide_index=True,
+                        column_config={
+                            "Pos": st.column_config.NumberColumn("Pos", format="%d"),
+                            "P": st.column_config.NumberColumn("P", format="%d"),
+                            "W": st.column_config.NumberColumn("W", format="%d"),
+                            "D": st.column_config.NumberColumn("D", format="%d"),
+                            "L": st.column_config.NumberColumn("L", format="%d"),
+                            "GF": st.column_config.NumberColumn("GF", format="%d"),
+                            "GA": st.column_config.NumberColumn("GA", format="%d"),
+                            "GD": st.column_config.NumberColumn("GD", format="%+d"),
+                            "Pts": st.column_config.NumberColumn("Pts", format="%d"),
+                            "Form": st.column_config.TextColumn("Last 5 Form"),
+                        },
+                    )
             except Exception as e:
                 st.error(f"Failed to render live standings table: {e}")
 

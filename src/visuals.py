@@ -22,10 +22,13 @@ TEAM_COLORS = {
     "Brighton": "#0057B8",
     "Burnley": "#6C1D45",
     "Chelsea": "#034694",
+    "Coventry City": "#77C5E8",
     "Crystal Palace": "#1B458F",
     "Everton": "#003399",
     "Fulham": "#000000",
+    "Hull City": "#F5A12D",
     "Ipswich": "#3A64A3",
+    "Ipswich Town": "#0053A0",
     "Leeds": "#FFCD00",
     "Leicester": "#003090",
     "Liverpool": "#C8102E",
@@ -80,6 +83,11 @@ def create_scatter_plot(data: pd.DataFrame) -> list:
     df_chart["Ownership_Pct"] = pd.to_numeric(df_chart["Ownership_Pct"], errors="coerce").fillna(0.0)
     df_chart["Cost"] = pd.to_numeric(df_chart["Cost"], errors="coerce").fillna(0.0)
     df_chart["Total Points"] = pd.to_numeric(df_chart["Total Points"], errors="coerce").fillna(0.0)
+    for col in ("VORP", "Form", "xG_xA_Delta"):
+        if col in df_chart.columns:
+            df_chart[col] = pd.to_numeric(df_chart[col], errors="coerce").fillna(0.0)
+        else:
+            df_chart[col] = 0.0
 
     min_cost, max_cost = df_chart["Cost"].min(), df_chart["Cost"].max()
     min_pts, max_pts = df_chart["Total Points"].min(), df_chart["Total Points"].max()
@@ -118,15 +126,17 @@ def create_scatter_plot(data: pd.DataFrame) -> list:
             tooltip=[
                 alt.Tooltip("First Name:N"), alt.Tooltip("Last Name:N"),
                 alt.Tooltip("Team:N"), alt.Tooltip("Position:N"),
-                alt.Tooltip("Cost:Q", format="£.1f"),
+                alt.Tooltip("Cost:Q", title="Cost (£M)", format=".1f"),
                 alt.Tooltip("Total Points:Q"),
-                alt.Tooltip("Value (Pts/Cost):Q", format=".2f"),
+                alt.Tooltip("Form:Q", format=".1f"),
+                alt.Tooltip("VORP:Q", format=".2f"),
+                alt.Tooltip("xG_xA_Delta:Q", title="xG/xA Delta", format="+.2f"),
                 alt.Tooltip("Ownership_Pct:Q", title="Ownership %", format=".1f"),
             ]
         ).properties(
             height=280,
             title=alt.TitleParams(text=f"{pos}", color=COLOR_TEXT, anchor="start", fontSize=15, dy=-10)
-        )
+        ).interactive()
         
         charts.append(_apply_dark_theme(chart))
 
@@ -176,14 +186,15 @@ def create_xpts_vs_cost_chart(data: pd.DataFrame, xpts_col: str = "Custom_xPts")
         tooltip=[
             alt.Tooltip(f"{player_col}:N"),
             alt.Tooltip("Team:N"),
-            alt.Tooltip("Cost:Q", format="£.1f"),
+            alt.Tooltip("Cost:Q", title="Cost (£M)", format=".1f"),
             alt.Tooltip(f"{xpts_col}:Q", format=".2f"),
         ],
     ).properties(height=480).interactive()
     return _apply_dark_theme(chart)
 
 def create_pizza_chart(player_data: pd.Series, position_data: pd.DataFrame) -> plt.Figure:
-    params = ["Cost", "Total Points", "Value (Pts/Cost)"]
+    value_col = "VORP" if "VORP" in position_data.columns else "Value (Pts/Cost)"
+    params = ["Cost", "Total Points", value_col]
     percentiles = [
         stats.percentileofscore(position_data[p].dropna(), player_data[p])
         for p in params
