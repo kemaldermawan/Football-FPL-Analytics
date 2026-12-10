@@ -103,17 +103,21 @@ if app_module == "FPL Decision Engine":
 
     if not raw_data.empty:
         # Mekanisme pertahanan: injeksi variabel dinamis jika ETL belum diperbarui
-        if "yellow_cards" not in raw_data.columns:
-            raw_data["yellow_cards"] = 0
-        if "news" not in raw_data.columns:
-            raw_data["news"] = ""
+        for col, default_val in (
+            ("yellow_cards", 0), ("bps", 0), ("saves", 0),
+            ("goals_scored", 0), ("assists", 0), ("clean_sheets", 0),
+            ("expected_goals_conceded", 0.0), ("news", ""),
+        ):
+            if col not in raw_data.columns:
+                raw_data[col] = default_val
 
         display_data = raw_data[[
             "id", "first_name", "second_name", "team_name", "position_name",
             "now_cost", "total_points", "ep_next", "minutes", "status",
             "chance_of_playing_next_round", "cost_change_event", "cost_change_start",
             "selected_by_percent", "transfers_in_event", "transfers_out_event",
-            "yellow_cards", "news"
+            "yellow_cards", "bps", "saves", "goals_scored", "assists",
+            "clean_sheets", "expected_goals_conceded", "news"
         ]].copy()
         
         display_data["now_cost"] = display_data["now_cost"] / 10.0
@@ -943,10 +947,14 @@ if app_module == "FPL Decision Engine":
             st.subheader("Advanced Quantitative & Probabilistic Models")
             st.info("Algorithmic BPS projections and automated mathematical bench prioritization.")
             
-            prob_data = calculate_expected_bps(filtered_data)
+            prob_data = calculate_expected_bps(
+                filtered_data,
+                fixture_context=fixture_table if "fixture_table" in locals() else None,
+                team_matches=team_matches if "team_matches" in locals() else None,
+            )
             
             st.markdown("#### Projected Bonus Points System (xBPS)")
-            st.caption("Linear algebraic evaluation of underlying expected statistics.")
+            st.caption("Per-90 fixture-contextual xBPS with Softmax Top-3 bonus ranking.")
             
             display_bps_cols = ["First Name", "Last Name", "Team", "Position", "expected_goals", "expected_assists", "Proj_xBPS", "Proj_Bonus_Points"]
             top_bonus_assets = prob_data.sort_values("Proj_xBPS", ascending=False).head(15)
@@ -956,7 +964,7 @@ if app_module == "FPL Decision Engine":
                 use_container_width=True, hide_index=True,
                 column_config={
                     "Proj_xBPS": st.column_config.NumberColumn("xBPS Index", format="%.2f"),
-                    "Proj_Bonus_Points": st.column_config.NumberColumn("Proj Bonus Pts", format="%d")
+                    "Proj_Bonus_Points": st.column_config.NumberColumn("Proj Bonus Pts", format="%.2f")
                 }
             )
             

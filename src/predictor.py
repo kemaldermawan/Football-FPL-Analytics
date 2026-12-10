@@ -7,7 +7,9 @@ import numpy as np
 import pandas as pd
 from scipy.stats import poisson
 
-RHO_DEFAULT = -0.13  # empirical low-score correlation dampener (Dixon-Coles)
+RHO_DEFAULT = -0.13          # empirical low-score correlation dampener (Dixon-Coles)
+TIME_DECAY_XI = 0.0065       # exponential decay rate per day (half-life ~106.6 days)
+PRIOR_MATCHES_DEFAULT = 6.0  # Empirical Bayes prior weight k
 
 
 def compute_team_strengths(team_form: pd.DataFrame,
@@ -44,17 +46,19 @@ def _valid_rating(teams: pd.DataFrame, cols: list) -> pd.Series:
 
 def compute_team_strengths_from_results(fixtures_df: pd.DataFrame,
                                          teams_df: pd.DataFrame,
-                                         prior_matches: float = 8.0,
-                                         team_col: str = "Team") -> pd.DataFrame:
+                                         prior_matches: float = PRIOR_MATCHES_DEFAULT,
+                                         team_col: str = "Team",
+                                         xi: float = TIME_DECAY_XI,
+                                         reference_date=None) -> pd.DataFrame:
     """Attack Strength / Defense Vulnerability (league average = 1.0) built
-    from the goals actually scored and conceded in finished FPL fixtures.
+    from time-decayed goals scored and conceded in finished FPL fixtures.
 
-    Every team's observed rate is shrunk toward FPL's own official team
-    ratings, as if the prior were worth `prior_matches` games of evidence:
-    early in the season (few matches) the ratings dominate, and as results
-    accumulate the observed goals take over. Teams are keyed by FPL team id
-    internally, so names always match the rest of the app (no Understat /
-    FPL name mismatch, and promoted clubs get a sensible prior).
+    Finished matches are weighted exponentially by recency:
+    ``w_m = exp(-xi * delta_days)`` where ``delta_days`` is measured from
+    ``reference_date`` (defaulting to the latest finished kickoff date).
+    Each team's weighted rate is shrunk via Empirical Bayes toward FPL's
+    official team ratings using effective sample size ``n_eff = sum(w_m)``
+    and prior weight ``k = prior_matches``.
 
     Returns columns: Team, Attack_Strength, Defense_Vulnerability,
     Matches_Played. Higher Defense_Vulnerability = leakier defence.
@@ -81,9 +85,9 @@ def compute_team_strengths_from_results(fixtures_df: pd.DataFrame,
     prior_atk = prior_atk_raw / prior_atk_raw.mean()
     prior_def_vuln = prior_def_raw.mean() / prior_def_raw  # strong defence -> low vulnerability
 
-    # --- Evidence: goals from finished fixtures ----------------------------
+    # --- Evidence: time-decayed goals from finished fixtures --------------
     zeros = pd.Series(0.0, index=teams.index)
-    n, gf, ga = zeros.copy(), zeros.copy(), zeros.copy()
+    n, n_eff, gf_eff, ga_eff = zeros.copy(), zeros.copy(), zeros.copy(), zeros.copy()
 
     needed = {"team_h", "team_a", "team_h_score", "team_a_score", "finished"}
     if fixtures_df is not None and not fixtures_df.empty and needed.issubset(fixtures_df.columns):
@@ -94,20 +98,50 @@ def compute_team_strengths_from_results(fixtures_df: pd.DataFrame,
         played = played[played["team_h"].isin(teams.index) & played["team_a"].isin(teams.index)]
 
         if not played.empty:
-            home = played.groupby("team_h").agg(
-                n=("team_h", "size"), gf=("team_h_score", "sum"), ga=("team_a_score", "sum"))
-            away = played.groupby("team_a").agg(
-                n=("team_a", "size"), gf=("team_a_score", "sum"), ga=("team_h_score", "sum"))
-            total = home.add(away, fill_value=0.0).reindex(teams.index).fillna(0.0)
-            n, gf, ga = total["n"], total["gf"], total["ga"]
+            decay = max(float(xi), 0.0)
+            if "kickoff_time" in played.columns and decay > 0.0:
+                kickoff_dt = pd.to_datetime(played["kickoff_time"], format="mixed", errors="coerce", utc=True)
+                if kickoff_dt.notna().any():
+                    ref_dt = (
+                        pd.to_datetime(reference_date, utc=True)
+                        if reference_date is not None
+                        else kickoff_dt.max()
+                    )
+                    delta_days = ((ref_dt - kickoff_dt).dt.total_seconds() / 86400.0).clip(lower=0.0)
+                    if delta_days.isna().any():
+                        delta_days = delta_days.fillna(delta_days.median())
+                    played["_w"] = np.exp(-decay * delta_days)
+                else:
+                    played["_w"] = 1.0
+            else:
+                played["_w"] = 1.0
 
-    league_goals_per_team_match = gf.sum() / n.sum() if n.sum() > 0 else 0.0
+            played["_w_hg"] = played["_w"] * played["team_h_score"]
+            played["_w_ag"] = played["_w"] * played["team_a_score"]
+
+            home = played.groupby("team_h").agg(
+                n=("team_h", "size"),
+                n_eff=("_w", "sum"),
+                gf_eff=("_w_hg", "sum"),
+                ga_eff=("_w_ag", "sum"),
+            )
+            away = played.groupby("team_a").agg(
+                n=("team_a", "size"),
+                n_eff=("_w", "sum"),
+                gf_eff=("_w_ag", "sum"),
+                ga_eff=("_w_hg", "sum"),
+            )
+            total = home.add(away, fill_value=0.0).reindex(teams.index).fillna(0.0)
+            n, n_eff, gf_eff, ga_eff = total["n"], total["n_eff"], total["gf_eff"], total["ga_eff"]
+
+    league_goals_per_team_match = gf_eff.sum() / n_eff.sum() if n_eff.sum() > 0 else 0.0
 
     if league_goals_per_team_match > 0:
-        safe_n = n.where(n > 0)  # NaN where a team has no matches yet
-        obs_atk = ((gf / safe_n) / league_goals_per_team_match).fillna(0.0)
-        obs_def = ((ga / safe_n) / league_goals_per_team_match).fillna(0.0)
-        w = n / (n + max(float(prior_matches), 1e-9))  # weight on evidence
+        safe_n_eff = n_eff.where(n_eff > 0)  # NaN where a team has no matches yet
+        obs_atk = ((gf_eff / safe_n_eff) / league_goals_per_team_match).fillna(0.0)
+        obs_def = ((ga_eff / safe_n_eff) / league_goals_per_team_match).fillna(0.0)
+        k = max(float(prior_matches), 1e-9)
+        w = n_eff / (n_eff + k)  # Empirical Bayes weight on effective sample size
         atk = w * obs_atk + (1.0 - w) * prior_atk
         dfn = w * obs_def + (1.0 - w) * prior_def_vuln
     else:
@@ -182,7 +216,9 @@ def generate_score_matrix(home_xg: float, away_xg: float, max_goals: int = 6,
         for a in range(min(2, max_goals) + 1):
             matrix[h, a] *= _dixon_coles_adjustment(h, a, home_xg, away_xg, rho)
 
-    matrix = matrix / matrix.sum()  # renormalize after adjustment
+    matrix = np.clip(matrix, 0.0, None)
+    total = matrix.sum()
+    matrix = matrix / total if total > 0 else matrix  # renormalize after adjustment
 
     cols = [f"Away {i}" for i in range(max_goals + 1)]
     idxs = [f"Home {i}" for i in range(max_goals + 1)]
@@ -266,7 +302,7 @@ def compute_league_standings(
 
         sort_cols = []
         if "kickoff_time" in played.columns:
-            played["_kickoff_dt"] = pd.to_datetime(played["kickoff_time"], errors="coerce", utc=True)
+            played["_kickoff_dt"] = pd.to_datetime(played["kickoff_time"], format="mixed", errors="coerce", utc=True)
             sort_cols.append("_kickoff_dt")
         if "event" in played.columns:
             played["_event_num"] = pd.to_numeric(played["event"], errors="coerce")

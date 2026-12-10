@@ -123,3 +123,71 @@ def test_partially_missing_fpl_ratings_use_median():
     teams.loc[3, "strength_defence_home"] = 0
     out = compute_team_strengths_from_results(_finished_fixtures(), teams)
     assert out[["Attack_Strength", "Defense_Vulnerability"]].notna().all().all()
+
+
+def test_time_decay_weights_recent_matches_more_heavily():
+    teams = pd.DataFrame({
+        "id": [1, 2, 3],
+        "name": ["RecentHot", "StaleHot", "Mid"],
+        "short_name": ["REC", "STL", "MID"],
+        "strength_attack_home": [1200, 1200, 1200],
+        "strength_attack_away": [1200, 1200, 1200],
+        "strength_defence_home": [1200, 1200, 1200],
+        "strength_defence_away": [1200, 1200, 1200],
+    })
+    ref = pd.Timestamp("2026-12-01T15:00:00Z")
+    old = (ref - pd.Timedelta(days=212)).isoformat()  # ~2 half-lives (w ~ 0.25)
+    new = ref.isoformat()                              # w = 1.0
+
+    # Both RecentHot and StaleHot have identical total goals (3 GF, 3 GA),
+    # but RecentHot's 3-0 win is today while StaleHot's 3-0 win was 212 days ago.
+    fixtures = pd.DataFrame({
+        "team_h": [1, 2, 1, 2],
+        "team_a": [3, 3, 3, 3],
+        "team_h_score": [0, 3, 3, 0],
+        "team_a_score": [3, 0, 0, 3],
+        "finished": [True, True, True, True],
+        "kickoff_time": [old, old, new, new],
+    })
+
+    decayed = compute_team_strengths_from_results(fixtures, teams, xi=0.0065, reference_date=ref).set_index("Team")
+    assert decayed.loc["RecentHot", "Attack_Strength"] > decayed.loc["StaleHot", "Attack_Strength"]
+    assert decayed.loc["RecentHot", "Defense_Vulnerability"] < decayed.loc["StaleHot", "Defense_Vulnerability"]
+
+    # Without decay (xi=0), identical total GF/GA yields identical ratings
+    flat = compute_team_strengths_from_results(fixtures, teams, xi=0.0, reference_date=ref).set_index("Team")
+    assert flat.loc["RecentHot", "Attack_Strength"] == pytest.approx(flat.loc["StaleHot", "Attack_Strength"])
+    assert flat.loc["RecentHot", "Defense_Vulnerability"] == pytest.approx(flat.loc["StaleHot", "Defense_Vulnerability"])
+
+
+def test_empirical_bayes_shrinkage_uses_effective_sample_size():
+    # Two teams with identical 1-0 wins, but one played 106 days ago (n_eff=0.5)
+    # and the other played today (n_eff=1.0), both starting from an inferior FPL prior.
+    teams = pd.DataFrame({
+        "id": [1, 2, 3],
+        "name": ["RecentWinner", "OldWinner", "Baseline"],
+        "short_name": ["RCW", "OLW", "BAS"],
+        "strength_attack_home": [1000, 1000, 1400],
+        "strength_attack_away": [1000, 1000, 1400],
+        "strength_defence_home": [1200, 1200, 1200],
+        "strength_defence_away": [1200, 1200, 1200],
+    })
+    ref = pd.Timestamp("2026-12-01T15:00:00Z")
+    half_life_ago = (ref - pd.Timedelta(days=106.6)).isoformat()
+
+    fixtures = pd.DataFrame({
+        "team_h": [1, 2],
+        "team_a": [3, 3],
+        "team_h_score": [3, 3],
+        "team_a_score": [0, 0],
+        "finished": [True, True],
+        "kickoff_time": [ref.isoformat(), half_life_ago],
+    })
+    out = compute_team_strengths_from_results(
+        fixtures, teams, prior_matches=6.0, xi=0.0065, reference_date=ref
+    ).set_index("Team")
+
+    # OldWinner has smaller n_eff (~0.5 vs 1.0), so its low prior pulls its Attack_Strength down more
+    assert out.loc["RecentWinner", "Attack_Strength"] > out.loc["OldWinner", "Attack_Strength"]
+    assert out.loc["RecentWinner", "Matches_Played"] == 1
+    assert out.loc["OldWinner", "Matches_Played"] == 1
